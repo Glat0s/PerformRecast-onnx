@@ -15,5 +15,14 @@ pytorch-lightning
 timm
 requests
 
-# Used by scripts/download_weights.sh; the script also auto-installs if missing.
+# Used by scripts/download_weights.sh / scripts/download_weights.py; the
+# scripts also auto-install gdown if missing.
 gdown
+
+# ONNX export + validation (scripts/export_onnx.py, scripts/onnx_inference.py).
+onnx
+onnxscript
+onnxconverter-common
+# Optional: only needed to run scripts/test_onnx_models.py via pytest
+# (the script also runs standalone without it).
+pytest

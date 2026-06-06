@@ -129,6 +129,14 @@ bash scripts/download_weights.sh
 PERFORMRECAST_PRETRAINED=/path/to/weights bash scripts/download_weights.sh
 ```
 
+On Windows (or anywhere without bash) use the equivalent Python script:
+
+```powershell
+python scripts/download_weights.py
+# Or, to use a different destination:
+python scripts/download_weights.py --dest D:/path/to/weights
+```
+
 After the script finishes, the layout looks like:
 
 ```
@@ -156,6 +164,80 @@ If you prefer to download manually, all checkpoints are hosted on Google Drive:
 | `vit_base_patch16_224.dino/pytorch_model.bin` | [Google Drive](https://drive.google.com/file/d/1L3HuaJNhd4fZ2E5SO2ZNxmwXpYmtXav0/view?usp=sharing) |
 | `buffalo_l.zip` (InsightFace)          | [Google Drive](https://drive.google.com/file/d/1U6Tgh4Rshhr-vbedvkEr2i4J_yN-C7u9/view?usp=sharing) |
 | `landmark.onnx`                        | [Google Drive](https://drive.google.com/file/d/1CjnT5pT1dKIE2SYuizBlhRge2fTohA4w/view?usp=sharing) |
+
+
+## ONNX export & inference
+
+The four trainable sub-networks can be exported to ONNX for portable,
+PyTorch-free deployment. Make sure the weights are downloaded first, then:
+
+```bash
+# fp32 export of all four models into onnx-models/
+python scripts/export_onnx.py
+
+# also emit fp16 variants where supported (see note below)
+python scripts/export_onnx.py --fp16
+```
+
+Each export is validated on the spot: the graph is checked with `onnx.checker`
+and run through onnxruntime, and the result is compared against the PyTorch
+reference within tolerance. The script exits non-zero if any fp32 model fails
+to round-trip. The already-ONNX auxiliary models (`landmark.onnx`, InsightFace
+`buffalo_l`) are copied into `onnx-models/` for a self-contained bundle.
+
+| ONNX file                              | Source | Inputs → Outputs | fp16 |
+| -------------------------------------- | ------ | ---------------- | ---- |
+| `appearance_feature_extractor.onnx` (F) | DINOv2 | `source_image` (1×3×512×512) → `feature_3d` (1×32×16×64×64) | ✅ |
+| `motion_extractor.onnx`             (M) | ConvNeXtV2 | `image` (1×3×256×256) → `pitch,yaw,roll,t,exp,scale,kp` | ✅ |
+| `warping_module.onnx`               (W) | — | `feature_3d`, `kp_driving`, `kp_source` → `occlusion_map`, `deformation`, `out` | fp32 only |
+| `spade_generator.onnx`              (G) | SPADE  | `feature` (1×256×64×64) → `out` (1×3×512×512) | fp32 only |
+
+**fp16 coverage.** `--fp16` emits `*_fp16.onnx` for **F** and **M** only.
+The warping module (W) uses a 5-D `grid_sample`, which has no fp16 kernel in
+the current onnxruntime (no CPU kernel; it crashes the CUDA EP), so W — and
+its decode partner G — are kept fp32. fp16 is validated on the CUDA EP when
+available (the CPU EP silently upcasts fp16→fp32 and would report misleadingly
+small errors); pass `--fp16-on-cpu` to force CPU validation.
+
+Re-validate the exported models at any time (skips models that are absent):
+
+```bash
+python scripts/test_onnx_models.py            # fp32
+python scripts/test_onnx_models.py --fp16     # also fp16 variants
+python -m pytest scripts/test_onnx_models.py -v
+```
+
+Run inference with the ONNX models via `PerformRecastONNX` (onnxruntime). It
+mirrors the PyTorch wrapper API. All models keep float32 graph I/O, so the
+calling code is identical for fp32 and fp16; in `fp16=True` mode, models
+without an fp16 variant (W, G) transparently fall back to their fp32 files:
+
+```python
+from scripts.onnx_inference import PerformRecastONNX
+runner = PerformRecastONNX("onnx-models", fp16=False, provider="auto")
+feature_3d = runner.appearance(source_image)        # F
+he         = runner.motion(driving_crop_256)         # M
+image      = runner.warp_decode(feature_3d, x_s, x_d)  # W + G
+```
+
+```bash
+# Smoke-test every exported model on dummy inputs
+python scripts/onnx_inference.py --self-test
+python scripts/onnx_inference.py --self-test --fp16 --provider cuda
+```
+
+> **GPU (onnxruntime-gpu).** The scripts auto-register a CUDA 12.x runtime for
+> the CUDA EP: if `CUDA_PATH` points at a 13.x toolkit, they look for a 12.x
+> toolkit (`CUDA_PATH_V12_*`, providing `cublasLt64_12.dll` + cuDNN 9) and add
+> its `bin` to the DLL search path. No package changes are needed — torch ships
+> its own CUDA 12.8 runtime and onnxruntime-gpu 1.26 accepts any CUDA 12.x.
+
+> **Note on the appearance extractor (F).** Its DINO ViT resamples positional
+> embeddings with *anti-aliased bicubic* interpolation, which ONNX Runtime
+> cannot reproduce on upscaling. Since the input crop is a fixed 512×512, the
+> exporter bakes the resampled embedding in as a constant, so the ONNX graph
+> matches PyTorch exactly. The warping module uses 5-D `grid_sample`, which
+> requires **opset 20** (the default).
 
 
 ## Quick start

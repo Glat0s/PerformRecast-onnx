@@ -37,6 +37,10 @@ Thumbs.db
 *.onnx
 *.ckpt
 *.safetensors
+*.bin
+
+# ONNX export outputs
+onnx-models/
 
 # Jupyter
 .ipynb_checkpoints/
