@@ -71,8 +71,7 @@ class PerformRecastONNX:
         for key in models:
             path = None
             if fp16:
-                # Prefer the fp16 variant; fall back to fp32 for models that
-                # have no fp16 export (W, G) so warp_decode still works.
+                # Prefer the mixed-precision fp16 variant; fall back to fp32 if absent.
                 fp16_path = osp.join(onnx_dir, _FILES[key].replace(".onnx", "_fp16.onnx"))
                 if osp.exists(fp16_path):
                     path, prec = fp16_path, "fp16"

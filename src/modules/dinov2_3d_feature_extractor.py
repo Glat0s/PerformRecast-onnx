@@ -3,6 +3,7 @@
 """
 Appearance extractor(F) defined in paper, which maps the source image s to a 3D appearance feature volume.
 """
+import math
 import os
 import numpy as np
 
@@ -116,12 +117,18 @@ class Dinov2FeatureExtractor(nn.Module):
         B, C, H, W = source_image.shape
         if not self.finetune:
             with torch.no_grad():
-                img_feats = torch.einsum('blc->bcl', self.dinov2_img_encoder(source_image))
+                img_feats = self.dinov2_img_encoder(source_image).transpose(1, 2)
         else:
-            img_feats = torch.einsum('blc->bcl', self.dinov2_img_encoder(source_image))
+            img_feats = self.dinov2_img_encoder(source_image).transpose(1, 2)
 
-        token_size = int(np.sqrt(H * W / img_feats.shape[-1]))
-        img_feats = img_feats.reshape(*img_feats.shape[:2], H // token_size, W // token_size)
+        num_tokens = img_feats.shape[-1]
+        if isinstance(H, int) and isinstance(W, int) and isinstance(num_tokens, int):
+            token_size = math.isqrt((H * W) // num_tokens)
+            grid_h, grid_w = H // token_size, W // token_size
+        else:
+            token_size = int(np.sqrt(H * W / num_tokens))
+            grid_h, grid_w = H // token_size, W // token_size
+        img_feats = img_feats.reshape(B, img_feats.shape[1], grid_h, grid_w)
         img_feats = F.gelu(self.t_conv(img_feats, output_size=(64, 64)))
         out = self.conv(img_feats)
 

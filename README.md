@@ -187,17 +187,39 @@ to round-trip. The already-ONNX auxiliary models (`landmark.onnx`, InsightFace
 
 | ONNX file                              | Source | Inputs → Outputs | fp16 |
 | -------------------------------------- | ------ | ---------------- | ---- |
-| `appearance_feature_extractor.onnx` (F) | DINOv2 | `source_image` (1×3×512×512) → `feature_3d` (1×32×16×64×64) | ✅ |
-| `motion_extractor.onnx`             (M) | ConvNeXtV2 | `image` (1×3×256×256) → `pitch,yaw,roll,t,exp,scale,kp` | ✅ |
-| `warping_module.onnx`               (W) | — | `feature_3d`, `kp_driving`, `kp_source` → `occlusion_map`, `deformation`, `out` | fp32 only |
-| `spade_generator.onnx`              (G) | SPADE  | `feature` (1×256×64×64) → `out` (1×3×512×512) | fp32 only |
+| `appearance_feature_extractor.onnx` (F) | DINOv2 | `source_image` (1×3×512×512) → `feature_3d` (1×32×16×64×64) | ✅ (mixed-precision) |
+| `motion_extractor.onnx`             (M) | ConvNeXtV2 (NCHW 1×1 convs) | `image` (1×3×256×256) → `pitch,yaw,roll,t,exp,scale,kp` | ✅ (GRN/LN in fp32; fp32 recommended) |
+| `warping_module.onnx`               (W) | DenseMotion + 3D Warp (≤5D) | `feature_3d`, `kp_driving`, `kp_source` → `occlusion_map`, `deformation`, `out` | ✅ (`GridSample`/Gaussian in fp32) |
+| `spade_generator.onnx`              (G) | SPADE (spectral-norm folded) | `feature` (1×256×64×64) → `out` (1×3×512×512) | ✅ (`InstanceNorm`/`Resize` in fp32) |
 
-**fp16 coverage.** `--fp16` emits `*_fp16.onnx` for **F** and **M** only.
-The warping module (W) uses a 5-D `grid_sample`, which has no fp16 kernel in
-the current onnxruntime (no CPU kernel; it crashes the CUDA EP), so W — and
-its decode partner G — are kept fp32. fp16 is validated on the CUDA EP when
-available (the CPU EP silently upcasts fp16→fp32 and would report misleadingly
-small errors); pass `--fp16-on-cpu` to force CPU validation.
+**Static shapes & TensorRT / TensorRT-RTX readiness.** All four models export
+with **static `batch=1` shapes** and inferred intermediate shapes by default
+(pass `--dynamic-batch` for legacy dynamic batch axes), and apply exact
+export-time graph cleanups validated against the unmodified PyTorch modules:
+- **G (`spade_generator.onnx`)**: folds PyTorch `spectral_norm` hooks into static
+  convolution weights (saving ~116 MB and eliminating 54 runtime spectral-norm
+  ops), eliminates 12 no-op `64×64 → 64×64` `Resize` ops, shares `128×128` and
+  `256×256` `seg` upsamples across SPADE blocks (18 → 4 `Resize` ops), and emits
+  a clean static `[1, 3, 512, 512]` output shape.
+- **M (`motion_extractor.onnx`)**: converts ConvNeXtV2 `pwconv1`/`pwconv2` to
+  native NCHW `1×1 Conv2d` with channels-first LayerNorm & GRN, eliminating all
+  36 NCHW↔NHWC `Transpose` ops and avoiding TensorRT-RTX's `pwconv` MatMul
+  fusion bug natively.
+- **W (`warping_module.onnx`)**: precomputes the `(1, 16, 64, 64, 3)` coordinate
+  grid as a single constant buffer (eliminating 3× runtime `Range`/`Tile`
+  rebuilds), uses native broadcast subtraction in `kp2gaussian` (eliminating
+  two 73.5 MB `.repeat(49)` copies), keeps all tensors strictly ≤5D under static
+  `batch=1`, and supports `--drop-unused-w-outputs` when only `out` is needed.
+- **F (`appearance_feature_extractor.onnx`)**: replaces `Einsum('blc->bcl')`
+  with `Transpose` and folds constant shape/SDPA scale chains alongside the
+  baked DINO ViT positional embedding.
+
+**fp16 coverage.** `--fp16` emits mixed-precision `*_fp16.onnx` variants for all
+four models while keeping float32 graph I/O (`keep_io_types=True`) and keeping
+numerically sensitive or FP32-only ops (`GridSample`, `Softmax`, `Exp`/`Pow` in
+W; `InstanceNormalization`/`Resize` in G; `ReduceL2`/LayerNorm reductions in M)
+in FP32. fp16 is validated on the CUDA EP when available; pass `--fp16-on-cpu`
+to validate on CPU.
 
 Re-validate the exported models at any time (skips models that are absent):
 
