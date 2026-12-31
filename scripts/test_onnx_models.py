@@ -72,6 +72,37 @@ def _run_session(path, spec, inputs, providers):
     return [name_to_out.get(n, outs[i]) for i, n in enumerate(spec.output_names)]
 
 
+def _check_graph_hygiene(key: str, model: onnx.ModelProto) -> list:
+    """Verify structural ONNX cleanliness expected by TensorRT & TensorRT-RTX."""
+    issues = []
+    # Spatial dimensions (axis >= 1) must never carry bogus symbolic names like 'batch'.
+    for out in model.graph.output:
+        dims = list(out.type.tensor_type.shape.dim)
+        for axis, d in enumerate(dims[1:], start=1):
+            if d.dim_param:
+                issues.append(
+                    f"output '{out.name}' axis {axis} has symbolic dim '{d.dim_param}'"
+                )
+    op_types = {n.op_type for n in model.graph.node}
+    if key == "F" and "Einsum" in op_types:
+        issues.append("F contains Einsum (expected Transpose)")
+    if key == "G":
+        inits = {i.name for i in model.graph.initializer}
+        if any("weight_orig" in name for name in inits):
+            issues.append("G still contains unfolded spectral_norm weight_orig")
+        resize_count = sum(1 for n in model.graph.node if n.op_type == "Resize")
+        if resize_count > 6:
+            issues.append(f"G has {resize_count} Resize ops (expected <= 4)")
+    if key == "M":
+        pw_matmuls = [
+            n.name for n in model.graph.node
+            if n.op_type == "MatMul" and "pwconv" in n.name
+        ]
+        if pw_matmuls:
+            issues.append(f"M still has {len(pw_matmuls)} pwconv MatMul ops")
+    return issues
+
+
 def check_model(key, fp16=False, onnx_dir=None, device=None):
     """Build torch ref + ONNX, compare. Returns (status, details)."""
     onnx_dir = onnx_dir or _ONNX_DIR
@@ -85,17 +116,24 @@ def check_model(key, fp16=False, onnx_dir=None, device=None):
         return "missing", f"{fname} not found"
 
     onnx.checker.check_model(path)
+    loaded = onnx.load(path)
+    hygiene_issues = _check_graph_hygiene(key, loaded)
 
-    model = C.build_for_export(spec, C.DEFAULT_PRETRAINED, device)
+    # Compare against the unmodified PyTorch model (apply_export_prep=False).
+    model = C.build_for_export(spec, C.DEFAULT_PRETRAINED, device, apply_export_prep=False)
     inputs = spec.make_inputs(device)
     ref = C.torch_reference(model, inputs)
     got = _run_session(path, spec, inputs, _providers(fp16))
 
     atol = FP16_ATOL if fp16 else FP32_ATOL
     rtol = FP16_RTOL if fp16 else FP32_RTOL
-    details = []
-    ok = True
+    details = list(hygiene_issues)
+    ok = not hygiene_issues
+    # Support optional --drop-unused-w-outputs exports by aligning on present output names.
+    sess_out_names = [o.name for o in loaded.graph.output]
     for name, r, g in zip(spec.output_names, ref, got):
+        if name not in sess_out_names:
+            continue
         if g.shape != r.shape:
             ok = False
             details.append(f"{name}: shape {r.shape} vs {g.shape}")

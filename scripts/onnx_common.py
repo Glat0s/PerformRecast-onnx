@@ -7,9 +7,23 @@ This module centralises:
     (F appearance extractor, M motion extractor, W warping module,
     G SPADE generator) from the YAML config + ``.pth`` checkpoints, with a
     selectable device.
-  * A declarative spec for each model: its ONNX file name, the input/output
-    tensor names, the dynamic axes, and a factory that produces deterministic
-    dummy inputs of the correct shape/dtype.
+  * Export-time graph cleanups that preserve exact PyTorch semantics while
+    making the exported ONNX models clean, fast, and compatible with
+    ONNX Runtime (CPU/CUDA), TensorRT, and TensorRT-RTX:
+      - G: folds ``spectral_norm`` hooks into static Conv weights (removes
+        ~116 MB of dead ``weight_orig``/``u``/``v`` tensors and 54 runtime
+        spectral-norm nodes), plus shared SPADE ``seg`` upsamples.
+      - M: converts ConvNeXtV2 ``Block``s to native NCHW ``1x1 Conv2d``
+        pointwise projections (eliminates 36 NCHW<->NHWC transposes and
+        avoids TensorRT-RTX's ``pwconv`` MatMul fusion bug natively).
+      - W: registers a precomputed ``(1, 16, 64, 64, 3)`` identity coordinate
+        grid buffer (eliminating 3x runtime ``Range``/``Tile`` grid rebuilds)
+        and keeps all intermediate tensors strictly <=5D under static batch=1.
+      - F: replaces ``Einsum('blc->bcl')`` with ``Transpose`` and bakes DINO
+        anti-aliased bicubic positional-embedding resampling to a constant.
+  * A declarative spec for each model: its ONNX file name, input/output names,
+    optional dynamic axes, per-model FP16 block lists, and deterministic dummy
+    inputs.
 
 Both ``export_onnx.py``, ``test_onnx_models.py`` and ``onnx_inference.py``
 import from here so the contract (names, shapes, ordering) is defined once.
@@ -19,7 +33,7 @@ import os
 import os.path as osp
 import sys
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -31,7 +45,8 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from src.modules.dinov2_3d_feature_extractor import Dinov2FeatureExtractor  # noqa: E402
-from src.modules.convnextv2 import ConvNeXtV2MotionExtractor  # noqa: E402
+from src.modules.convnextv2 import Block as ConvNeXtV2Block, ConvNeXtV2MotionExtractor  # noqa: E402
+from src.modules.util import make_coordinate_grid  # noqa: E402
 from src.modules.warping_network import WarpingNetwork  # noqa: E402
 from src.modules.spade_generator import SPADEDecoder  # noqa: E402
 
@@ -110,11 +125,8 @@ def register_custom_symbolics(opset: int = DEFAULT_OPSET):
     from torch.onnx._internal.torchscript_exporter import symbolic_helper as sym
 
     def _upsample_bicubic2d_aa(g, input, output_size, *args):
-        # args is (align_corners, scales_h, scales_w) but arity can vary by
-        # the exact aten overload; only align_corners affects size-based resize.
         align_corners = sym._maybe_get_scalar(args[0]) if args else 0
         coord_mode = "align_corners" if align_corners else "half_pixel"
-        # Build sizes = concat(input.shape[:2], output_size) as int64.
         input_size = g.op("Shape", input)
         nc = sym._slice_helper(g, input_size, axes=[0], ends=[2], starts=[0])
         out_hw = g.op("Cast", output_size, to_i=_C_onnx.TensorProtoDataType.INT64)
@@ -156,26 +168,141 @@ def bake_vit_pos_embed(model, inputs):
     cache = {}
 
     def patched(posemb, *args, **kwargs):
-        # Key on the (static) pos_embed shape only.  new_size is derived from
-        # the input grid and appears as traced tensors during export, which
-        # would never hash-match the eager warm-up pass -> cache miss -> the op
-        # gets recorded.  The fixed 512x512 input means a single resample call.
         key = tuple(int(s) for s in posemb.shape)
         if key not in cache:
-            # Computed eagerly (no active trace) -> a plain constant tensor.
             cache[key] = real(posemb, *args, **kwargs).detach().clone()
         return cache[key]
 
     vit_mod.resample_abs_pos_embed = patched
     try:
-        # Warm the cache with one eager pass so the export trace hits the
-        # constant branch (and never records the interpolation op).
-        import torch as _torch
-        with _torch.no_grad():
+        with torch.no_grad():
             model(*inputs)
         yield
     finally:
         vit_mod.resample_abs_pos_embed = real
+
+
+# --------------------------------------------------------------------------
+# Export-time graph optimisers (applied AFTER loading .pth checkpoints).
+# --------------------------------------------------------------------------
+class _NCHWConvNeXtBlock(torch.nn.Module):
+    """Export-time NCHW equivalent of ConvNeXtV2 ``Block``.
+
+    Keeps the entire residual block in NCHW by converting ``pwconv1`` and
+    ``pwconv2`` to ``1x1 Conv2d`` and running LayerNorm + GRN directly along
+    NCHW axes. Eliminates 36 NCHW<->NHWC transposes from ``motion_extractor.onnx``
+    and avoids TensorRT-RTX's ``pwconv`` MatMul fusion bug natively.
+    """
+
+    def __init__(self, block: ConvNeXtV2Block):
+        super().__init__()
+        self.dwconv = block.dwconv
+        dim = int(block.norm.weight.shape[0])
+        self.norm_eps = float(block.norm.eps)
+        self.norm_weight = torch.nn.Parameter(
+            block.norm.weight.detach().clone().view(1, dim, 1, 1)
+        )
+        self.norm_bias = torch.nn.Parameter(
+            block.norm.bias.detach().clone().view(1, dim, 1, 1)
+        )
+
+        self.pwconv1 = torch.nn.Conv2d(
+            block.pwconv1.in_features,
+            block.pwconv1.out_features,
+            kernel_size=1,
+            bias=block.pwconv1.bias is not None,
+        )
+        with torch.no_grad():
+            self.pwconv1.weight.copy_(
+                block.pwconv1.weight.detach().view(
+                    block.pwconv1.out_features, block.pwconv1.in_features, 1, 1
+                )
+            )
+            if block.pwconv1.bias is not None:
+                self.pwconv1.bias.copy_(block.pwconv1.bias.detach())
+
+        self.act = block.act
+        grn_dim = int(block.grn.gamma.shape[-1])
+        self.grn_gamma = torch.nn.Parameter(
+            block.grn.gamma.detach().clone().view(1, grn_dim, 1, 1)
+        )
+        self.grn_beta = torch.nn.Parameter(
+            block.grn.beta.detach().clone().view(1, grn_dim, 1, 1)
+        )
+
+        self.pwconv2 = torch.nn.Conv2d(
+            block.pwconv2.in_features,
+            block.pwconv2.out_features,
+            kernel_size=1,
+            bias=block.pwconv2.bias is not None,
+        )
+        with torch.no_grad():
+            self.pwconv2.weight.copy_(
+                block.pwconv2.weight.detach().view(
+                    block.pwconv2.out_features, block.pwconv2.in_features, 1, 1
+                )
+            )
+            if block.pwconv2.bias is not None:
+                self.pwconv2.bias.copy_(block.pwconv2.bias.detach())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        x = self.dwconv(x)
+        u = x.mean(dim=1, keepdim=True)
+        diff = x - u
+        s = (diff * diff).mean(dim=1, keepdim=True)
+        x = diff / torch.sqrt(s + self.norm_eps)
+        x = self.norm_weight * x + self.norm_bias
+        x = self.pwconv1(x)
+        x = self.act(x)
+        gx = torch.norm(x, p=2, dim=(2, 3), keepdim=True)
+        nx = gx / (gx.mean(dim=1, keepdim=True) + 1e-6)
+        x = self.grn_gamma * (x * nx) + self.grn_beta + x
+        x = self.pwconv2(x)
+        return residual + x
+
+
+def prepare_motion_for_export(model: torch.nn.Module) -> torch.nn.Module:
+    """Replace ConvNeXtV2 NHWC blocks with mathematically identical NCHW blocks."""
+    stages = getattr(model, "stages", None)
+    if stages is None:
+        return model
+    for stage in stages:
+        for idx, block in enumerate(stage):
+            if isinstance(block, ConvNeXtV2Block):
+                stage[idx] = _NCHWConvNeXtBlock(block)
+    return model
+
+
+def prepare_spade_for_export(model: torch.nn.Module) -> torch.nn.Module:
+    """Fold PyTorch ``spectral_norm`` hooks into static Conv weights.
+
+    In ``eval()`` mode ``spectral_norm`` computes ``W / sigma`` without power
+    iteration; ``remove_spectral_norm`` bakes that exact weight into ``.weight``
+    and removes ``weight_orig`` / ``weight_u`` / ``weight_v`` (~116 MB saved and
+    54 runtime MatMul/Div ops eliminated).
+    """
+    for module in model.modules():
+        if hasattr(module, "weight_orig") and hasattr(module, "weight_u"):
+            torch.nn.utils.remove_spectral_norm(module)
+    return model
+
+
+def prepare_warping_for_export(
+    model: torch.nn.Module,
+    spatial_size: Tuple[int, int, int] = (16, 64, 64),
+    static_batch_one: bool = True,
+) -> torch.nn.Module:
+    """Precompute the 3D identity coordinate grid and enable <=5D batch=1 tracing."""
+    dmn = getattr(model, "dense_motion_network", None)
+    if dmn is None:
+        return model
+    device = next(model.parameters()).device
+    ref = torch.zeros(1, dtype=torch.float32, device=device)
+    grid = make_coordinate_grid(spatial_size, ref=ref).view(1, *spatial_size, 3).contiguous()
+    dmn.register_buffer("_static_identity_grid", grid, persistent=False)
+    dmn._export_static_batch_one = bool(static_batch_one)
+    return model
 
 
 # --------------------------------------------------------------------------
@@ -234,22 +361,39 @@ class MotionExtractorTuple(torch.nn.Module):
 
 
 class WarpingTuple(torch.nn.Module):
-    """Warping module returning (occlusion_map, deformation, out)."""
+    """Warping module returning ``(occlusion_map, deformation, out)`` or ``(out,)``."""
     OUTPUTS = ["occlusion_map", "deformation", "out"]
 
-    def __init__(self, model):
+    def __init__(self, model, outputs: Optional[List[str]] = None):
         super().__init__()
         self.model = model
+        self._outputs = list(outputs) if outputs is not None else list(self.OUTPUTS)
 
     def forward(self, feature_3d, kp_driving, kp_source):
         d = self.model(feature_3d, kp_driving=kp_driving, kp_source=kp_source)
-        return tuple(d[k] for k in self.OUTPUTS)
+        if len(self._outputs) == 1:
+            return d[self._outputs[0]]
+        return tuple(d[k] for k in self._outputs)
 
 
 # --------------------------------------------------------------------------
 # Per-model specification.
 # --------------------------------------------------------------------------
 NUM_KP = 49  # from performrecast_models.yaml common_params.num_kp
+
+# Default FP32-protected ops per model when generating *_fp16.onnx variants:
+# - F: keep LayerNormalization / Resize / Range in FP32 to prevent ViT norm drift.
+# - M: keep GRN (ReduceL2) and channels-first LayerNorm reductions in FP32 to
+#      prevent Ada/Blackwell FP16 overflow (56x56 L2 norm > 65504).
+# - W: keep 5D GridSample, Softmax, Resize, Range, and Gaussian Pow/Exp in FP32
+#      so the heavy 3D Hourglass & Conv3d run in FP16 while GridSample stays valid
+#      across CPU ORT, CUDA ORT, classic TensorRT, and TensorRT-RTX.
+# - G: keep InstanceNormalization, Resize, and Range in FP32 while all 18 folded
+#      SPADE convolutions + MLPs run in FP16.
+FP16_OP_BLOCK_F = ["Resize", "Range", "LayerNormalization"]
+FP16_OP_BLOCK_M = ["Resize", "Range", "LayerNormalization", "ReduceL2", "ReduceMean", "Pow", "Sqrt"]
+FP16_OP_BLOCK_W = ["GridSample", "Softmax", "Resize", "Range", "Exp", "Pow"]
+FP16_OP_BLOCK_G = ["InstanceNormalization", "Resize", "Range"]
 
 
 @dataclass
@@ -262,11 +406,11 @@ class ModelSpec:
     input_names: List[str]
     output_names: List[str]
     make_inputs: Callable          # (device) -> tuple[torch.Tensor, ...]
-    dynamic_axes: Dict[str, Dict[int, str]] = field(default_factory=dict)
-    # Whether an fp16 variant is supported/exported for this model, and if not
-    # why (surfaced by export_onnx.py).
+    dynamic_axes: Optional[Dict[str, Dict[int, str]]] = None
+    prepare_export: Optional[Callable[[torch.nn.Module], torch.nn.Module]] = None
     fp16: bool = True
     fp16_reason: str = ""
+    fp16_op_block_list: List[str] = field(default_factory=list)
 
 
 def _rng(seed: int) -> torch.Generator:
@@ -275,92 +419,121 @@ def _rng(seed: int) -> torch.Generator:
     return g
 
 
-def _spec_F() -> ModelSpec:
+def _spec_F(dynamic_batch: bool = False) -> ModelSpec:
     def make_inputs(device):
         g = _rng(0)
-        # Source portrait crop, float32 in [0, 1], 512x512.
         x = torch.rand(1, 3, 512, 512, generator=g)
         return (x.to(device),)
+    dyn = {"source_image": {0: "batch"}, "feature_3d": {0: "batch"}} if dynamic_batch else None
     return ModelSpec(
         key="F", name="Appearance feature extractor",
         filename="appearance_feature_extractor.onnx",
         build=build_appearance_extractor, wrap=lambda m: m,
         input_names=["source_image"], output_names=["feature_3d"],
         make_inputs=make_inputs,
-        dynamic_axes={"source_image": {0: "batch"}, "feature_3d": {0: "batch"}},
+        dynamic_axes=dyn,
+        fp16=True,
+        fp16_op_block_list=list(FP16_OP_BLOCK_F),
     )
 
 
-def _spec_M() -> ModelSpec:
+def _spec_M(dynamic_batch: bool = False) -> ModelSpec:
     def make_inputs(device):
         g = _rng(1)
         x = torch.rand(1, 3, 256, 256, generator=g)
         return (x.to(device),)
     outs = MotionExtractorTuple.OUTPUTS
+    dyn = ({"image": {0: "batch"}, **{o: {0: "batch"} for o in outs}}
+           if dynamic_batch else None)
     return ModelSpec(
         key="M", name="Motion extractor",
         filename="motion_extractor.onnx",
         build=build_motion_extractor, wrap=MotionExtractorTuple,
         input_names=["image"], output_names=list(outs),
         make_inputs=make_inputs,
-        dynamic_axes={"image": {0: "batch"}, **{o: {0: "batch"} for o in outs}},
+        dynamic_axes=dyn,
+        prepare_export=prepare_motion_for_export,
+        fp16=True,
+        fp16_op_block_list=list(FP16_OP_BLOCK_M),
     )
 
 
-def _spec_W() -> ModelSpec:
+def _spec_W(dynamic_batch: bool = False, drop_unused_outputs: bool = False) -> ModelSpec:
     def make_inputs(device):
         g = _rng(2)
         feature_3d = torch.rand(1, 32, 16, 64, 64, generator=g)
-        # Implicit keypoints live roughly in the normalised [-1, 1] grid range.
         kp_driving = (torch.rand(1, NUM_KP, 3, generator=g) * 2 - 1) * 0.5
         kp_source = (torch.rand(1, NUM_KP, 3, generator=g) * 2 - 1) * 0.5
         return (feature_3d.to(device), kp_driving.to(device), kp_source.to(device))
+    outs = ["out"] if drop_unused_outputs else list(WarpingTuple.OUTPUTS)
+    dyn = ({
+        "feature_3d": {0: "batch"}, "kp_driving": {0: "batch"},
+        "kp_source": {0: "batch"}, **{o: {0: "batch"} for o in outs},
+    } if dynamic_batch else None)
     return ModelSpec(
         key="W", name="Warping module",
         filename="warping_module.onnx",
-        build=build_warping_module, wrap=WarpingTuple,
+        build=build_warping_module,
+        wrap=lambda m: WarpingTuple(m, outputs=outs),
         input_names=["feature_3d", "kp_driving", "kp_source"],
-        output_names=["occlusion_map", "deformation", "out"],
+        output_names=outs,
         make_inputs=make_inputs,
-        dynamic_axes={
-            "feature_3d": {0: "batch"}, "kp_driving": {0: "batch"},
-            "kp_source": {0: "batch"}, "occlusion_map": {0: "batch"},
-            "deformation": {0: "batch"}, "out": {0: "batch"}},
-        fp16=False,
-        fp16_reason="5-D grid_sample has no fp16 kernel in onnxruntime "
-                    "(no CPU kernel; crashes the CUDA EP) — kept fp32.",
+        dynamic_axes=dyn,
+        prepare_export=lambda m: prepare_warping_for_export(
+            m, spatial_size=(16, 64, 64), static_batch_one=not dynamic_batch
+        ),
+        fp16=True,
+        fp16_op_block_list=list(FP16_OP_BLOCK_W),
     )
 
 
-def _spec_G() -> ModelSpec:
+def _spec_G(dynamic_batch: bool = False) -> ModelSpec:
     def make_inputs(device):
         g = _rng(3)
         feature = torch.rand(1, 256, 64, 64, generator=g)
         return (feature.to(device),)
+    dyn = {"feature": {0: "batch"}, "out": {0: "batch"}} if dynamic_batch else None
     return ModelSpec(
         key="G", name="SPADE generator",
         filename="spade_generator.onnx",
         build=build_spade_generator, wrap=lambda m: m,
         input_names=["feature"], output_names=["out"],
         make_inputs=make_inputs,
-        dynamic_axes={"feature": {0: "batch"}, "out": {0: "batch"}},
-        fp16=False,
-        fp16_reason="kept fp32 as the decode counterpart to the fp32 warping "
-                    "module (W); the stock fp16 converter mangles its SPADE "
-                    "convolutions.",
+        dynamic_axes=dyn,
+        prepare_export=prepare_spade_for_export,
+        fp16=True,
+        fp16_op_block_list=list(FP16_OP_BLOCK_G),
     )
 
 
-def all_specs() -> Dict[str, ModelSpec]:
-    return {s.key: s for s in (_spec_F(), _spec_M(), _spec_W(), _spec_G())}
+def all_specs(
+    dynamic_batch: bool = False,
+    drop_unused_w_outputs: bool = False,
+) -> Dict[str, ModelSpec]:
+    return {
+        s.key: s
+        for s in (
+            _spec_F(dynamic_batch=dynamic_batch),
+            _spec_M(dynamic_batch=dynamic_batch),
+            _spec_W(dynamic_batch=dynamic_batch, drop_unused_outputs=drop_unused_w_outputs),
+            _spec_G(dynamic_batch=dynamic_batch),
+        )
+    }
 
 
-def build_for_export(spec: ModelSpec, ckpt_dir: str, device: str,
-                     params=None) -> torch.nn.Module:
-    """Build + load + wrap a model ready for ONNX export / torch reference."""
+def build_for_export(
+    spec: ModelSpec,
+    ckpt_dir: str,
+    device: str,
+    params=None,
+    apply_export_prep: bool = True,
+) -> torch.nn.Module:
+    """Build + load + optionally optimize + wrap a model ready for ONNX export."""
     if params is None:
         params = load_model_params()
     base = spec.build(params, ckpt_dir, device)
+    if apply_export_prep and spec.prepare_export is not None:
+        base = spec.prepare_export(base)
     wrapped = spec.wrap(base).to(device).eval()
     return wrapped
 

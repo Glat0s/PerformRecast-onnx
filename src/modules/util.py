@@ -14,24 +14,25 @@ import warnings
 import collections.abc
 from itertools import repeat
 
-def kp2gaussian(kp, spatial_size, kp_variance):
+def kp2gaussian(kp, spatial_size, kp_variance, coordinate_grid=None):
     """
     Transform a keypoint into gaussian like representation
     """
     mean = kp
 
-    coordinate_grid = make_coordinate_grid(spatial_size, mean)
     number_of_leading_dimensions = len(mean.shape) - 1
-    shape = (1,) * number_of_leading_dimensions + coordinate_grid.shape
+    if coordinate_grid is None:
+        coordinate_grid = make_coordinate_grid(spatial_size, mean)
+    d, h, w = spatial_size
+    shape = (1,) * number_of_leading_dimensions + (d, h, w, 3)
     coordinate_grid = coordinate_grid.view(*shape)
-    repeats = mean.shape[:number_of_leading_dimensions] + (1, 1, 1, 1)
-    coordinate_grid = coordinate_grid.repeat(*repeats)
 
-    # Preprocess kp shape
-    shape = mean.shape[:number_of_leading_dimensions] + (1, 1, 1, 3)
-    mean = mean.view(*shape)
+    # Preprocess kp shape; rely on native broadcasting instead of materialising
+    # an explicit (bs, num_kp, d, h, w, 3) copy of coordinate_grid.
+    mean_shape = mean.shape[:number_of_leading_dimensions] + (1, 1, 1, 3)
+    mean = mean.view(*mean_shape)
 
-    mean_sub = (coordinate_grid - mean)
+    mean_sub = coordinate_grid - mean
 
     out = torch.exp(-0.5 * (mean_sub ** 2).sum(-1) / kp_variance)
 
@@ -267,7 +268,8 @@ class SPADE(nn.Module):
 
     def forward(self, x, segmap):
         normalized = self.param_free_norm(x)
-        segmap = F.interpolate(segmap, size=x.size()[2:], mode='nearest')
+        if segmap.shape[2] != x.shape[2] or segmap.shape[3] != x.shape[3]:
+            segmap = F.interpolate(segmap, size=x.size()[2:], mode='nearest')
         actv = self.mlp_shared(segmap)
         gamma = self.mlp_gamma(actv)
         beta = self.mlp_beta(actv)

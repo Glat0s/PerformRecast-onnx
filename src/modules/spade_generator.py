@@ -48,9 +48,11 @@ class SPADEDecoder(nn.Module):
         x = self.G_middle_5(x, seg)
 
         x = self.up(x)  # Bx512x64x64 -> Bx512x128x128
-        x = self.up_0(x, seg)  # Bx512x128x128 -> Bx256x128x128
+        seg_128 = self.up(seg)  # Bx256x64x64 -> Bx256x128x128 (shared across up_0 SPADE blocks)
+        x = self.up_0(x, seg_128)  # Bx512x128x128 -> Bx256x128x128
         x = self.up(x)  # Bx256x128x128 -> Bx256x256x256
-        x = self.up_1(x, seg)  # Bx256x256x256 -> Bx64x256x256
+        seg_256 = self.up(seg_128)  # Bx256x128x128 -> Bx256x256x256 (shared across up_1 SPADE blocks)
+        x = self.up_1(x, seg_256)  # Bx256x256x256 -> Bx64x256x256
 
         x = self.conv_img(F.leaky_relu(x, 2e-1))  # Bx64x256x256 -> Bx3xHxW
         x = torch.sigmoid(x)  # Bx3xHxW
